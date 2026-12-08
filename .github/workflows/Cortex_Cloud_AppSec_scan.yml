@@ -1,0 +1,353 @@
+name: Cortex Cloud AppSec Scan
+
+on:
+  push:
+    branches:
+      - development
+  pull_request:
+    branches:
+      - development
+  workflow_dispatch:
+    inputs:
+      target_directory:
+        description: "Directory to scan during live demo"
+        required: true
+        default: "misconfigured_IAC_templates"
+        type: choice
+        options:
+          - misconfigured_IAC_templates
+          - secure_IAC_templates
+          - backups/k8s-manifests
+      enforcement_mode:
+        description: "'audit' uses --soft-fail so all steps run; 'enforce' blocks on Cortex Cloud policy violations"
+        required: true
+        default: "audit"
+        type: choice
+        options:
+          - audit
+          - enforce
+      run_container_image_scan:
+        description: "Build sca_dockerfile/Dockerfile.sca and run CWP image scan + SBOM"
+        required: false
+        default: true
+        type: boolean
+      run_live_api_scan:
+        description: "Launch demo API container and run live API Security endpoint scan (requires api/openapi.yaml and docker/Dockerfile)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  security-events: write
+
+env:
+  CORTEX_CLI_VERSION: "0.78.0"
+  CORTEX_CLI_SHA256: "67a8db79dfd76ff97dea25b94cfdbf4db1fb1f9d34f63ec948d06d60e2318c96"
+  CORTEX_API_BASE_URL: ${{ secrets.CORTEX_API_BASE_URL }}
+  CORTEX_API_KEY: ${{ secrets.CORTEX_API_KEY }}
+  CORTEX_API_KEY_ID: ${{ secrets.CORTEX_API_KEY_ID }}
+  TARGET_DIR: ${{ github.event.inputs.target_directory || 'misconfigured_IAC_templates' }}
+  ENFORCEMENT_MODE: ${{ github.event.inputs.enforcement_mode || 'audit' }}
+
+jobs:
+  cortex-appsec-scan:
+    name: "Cortex Cloud AppSec, Container & API Scan"
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Installed ONCE: Mandatory Layer 1 runtime for Cortex SCA engine
+      - name: Setup Node.js v22 (Required for SCA)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Installed ONCE: Required for CWP image scan and Live API Security scan (Java 11+)
+      - name: Setup Java 17 (Required for CWP and API Security)
+        if: ${{ github.event.inputs.run_container_image_scan != 'false' || github.event.inputs.run_live_api_scan != 'false' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      # Installed ONCE for all scan steps in this job
+      - name: Install system prerequisites and verified Cortex CLI
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo apt-get install -y libhyperscan5 curl jq
+          mkdir -p /tmp/cortexcli-dist
+          curl -fsSL "https://github.com/PaloAltoNetworks/homebrew-cortexcli/releases/download/v${CORTEX_CLI_VERSION}/cortexcli-${CORTEX_CLI_VERSION}-linux-amd64.tar.gz" -o /tmp/cortexcli-dist/cortexcli.tar.gz
+          echo "${CORTEX_CLI_SHA256}  /tmp/cortexcli-dist/cortexcli.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/cortexcli-dist/cortexcli.tar.gz -C /tmp/cortexcli-dist
+          BIN_PATH="$(find /tmp/cortexcli-dist -maxdepth 2 -type f -name cortexcli | head -n 1)"
+          sudo mv "${BIN_PATH}" /usr/local/bin/cortexcli
+          sudo chmod +x /usr/local/bin/cortexcli
+          cortexcli --version
+
+      # Step 1a: CloudFormation IaC Misconfiguration Scan
+      - name: "Step 1a: CloudFormation IaC Scan (${{ env.TARGET_DIR }})"
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          GLOBAL_FLAGS="--upload-mode upload --log"
+          if [ "${ENFORCEMENT_MODE}" = "audit" ]; then
+            GLOBAL_FLAGS="${GLOBAL_FLAGS} --soft-fail"
+          fi
+          cortexcli ${GLOBAL_FLAGS} code scan \
+            --directory "${GITHUB_WORKSPACE}/${TARGET_DIR}" \
+            --repo-id "${{ github.repository }}" \
+            --branch "${{ github.ref_name }}" \
+            --source GITHUB_ACTIONS \
+            --framework cloudformation \
+            --output sarif \
+            --output-file-path reports/cloudformation-results.sarif
+
+      # Step 1b: Kubernetes IaC Misconfiguration Scan
+      - name: "Step 1b: Kubernetes IaC Scan (${{ env.TARGET_DIR }})"
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          GLOBAL_FLAGS="--upload-mode upload --log"
+          if [ "${ENFORCEMENT_MODE}" = "audit" ]; then
+            GLOBAL_FLAGS="${GLOBAL_FLAGS} --soft-fail"
+          fi
+          cortexcli ${GLOBAL_FLAGS} code scan \
+            --directory "${GITHUB_WORKSPACE}/${TARGET_DIR}" \
+            --repo-id "${{ github.repository }}" \
+            --branch "${{ github.ref_name }}" \
+            --source GITHUB_ACTIONS \
+            --framework kubernetes \
+            --output sarif \
+            --output-file-path reports/kubernetes-results.sarif
+
+      # Step 1c: Terraform IaC Misconfiguration Scan (also evaluates built-in AI/ML IaC rules when .tf files exist)
+      - name: "Step 1c: Terraform IaC Scan (${{ env.TARGET_DIR }})"
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          GLOBAL_FLAGS="--upload-mode upload --log"
+          if [ "${ENFORCEMENT_MODE}" = "audit" ]; then
+            GLOBAL_FLAGS="${GLOBAL_FLAGS} --soft-fail"
+          fi
+          cortexcli ${GLOBAL_FLAGS} code scan \
+            --directory "${GITHUB_WORKSPACE}/${TARGET_DIR}" \
+            --repo-id "${{ github.repository }}" \
+            --branch "${{ github.ref_name }}" \
+            --source GITHUB_ACTIONS \
+            --framework terraform \
+            --output sarif \
+            --output-file-path reports/terraform-results.sarif
+
+      # Step 1d: Dockerfile Static Security Scan
+      - name: "Step 1d: Dockerfile Static Scan (${{ env.TARGET_DIR }})"
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          GLOBAL_FLAGS="--upload-mode upload --log"
+          if [ "${ENFORCEMENT_MODE}" = "audit" ]; then
+            GLOBAL_FLAGS="${GLOBAL_FLAGS} --soft-fail"
+          fi
+          cortexcli ${GLOBAL_FLAGS} code scan \
+            --directory "${GITHUB_WORKSPACE}/${TARGET_DIR}" \
+            --repo-id "${{ github.repository }}" \
+            --branch "${{ github.ref_name }}" \
+            --source GITHUB_ACTIONS \
+            --framework dockerfile \
+            --output sarif \
+            --output-file-path reports/dockerfile-results.sarif
+
+      # Step 1e: Hardcoded Secrets Detection
+      - name: "Step 1e: Hardcoded Secrets Scan (${{ env.TARGET_DIR }})"
+        env:
+          # Set to "true" only if you want Cortex CLI to validate detected secrets against live services
+          CORTEX_APPSEC_VALIDATE_SECRETS: "false"
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          GLOBAL_FLAGS="--upload-mode upload --log"
+          if [ "${ENFORCEMENT_MODE}" = "audit" ]; then
+            GLOBAL_FLAGS="${GLOBAL_FLAGS} --soft-fail"
+          fi
+          cortexcli ${GLOBAL_FLAGS} code scan \
+            --directory "${GITHUB_WORKSPACE}/${TARGET_DIR}" \
+            --repo-id "${{ github.repository }}" \
+            --branch "${{ github.ref_name }}" \
+            --source GITHUB_ACTIONS \
+            --framework secrets \
+            --output json \
+            --output-file-path reports/secrets-results.json
+
+      # Step 1f: Open-Source SCA, License Compliance, Malicious Packages & SPDX SBOM
+      # Runs from repo root (${GITHUB_WORKSPACE}) so directory basename matches <repo> in --repo-id for SCA suppression
+      - name: "Step 1f: SCA Vulnerabilities, License Compliance & SPDX SBOM"
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          if [ -f "${GITHUB_WORKSPACE}/app/package.json" ]; then
+            (cd "${GITHUB_WORKSPACE}/app" && npm install --package-lock-only --ignore-scripts)
+          fi
+
+          GLOBAL_FLAGS="--upload-mode upload --log"
+          if [ "${ENFORCEMENT_MODE}" = "audit" ]; then
+            GLOBAL_FLAGS="${GLOBAL_FLAGS} --soft-fail"
+          fi
+          cortexcli ${GLOBAL_FLAGS} code scan \
+            --directory "${GITHUB_WORKSPACE}" \
+            --repo-id "${{ github.repository }}" \
+            --branch "${{ github.ref_name }}" \
+            --source GITHUB_ACTIONS \
+            --framework sca \
+            --output json \
+            --output-file-path reports/sca-results.json
+
+          cortexcli --upload-mode no-upload --soft-fail code scan \
+            --directory "${GITHUB_WORKSPACE}" \
+            --repo-id "${{ github.repository }}" \
+            --branch "${{ github.ref_name }}" \
+            --source GITHUB_ACTIONS \
+            --framework sca \
+            --output spdx \
+            --output-file-path reports/app-sbom.spdx
+
+      # Step 1g: OpenAPI Specification Static Security Scan
+      - name: "Step 1g: OpenAPI Spec Static Scan"
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          OPENAPI_DIR="${GITHUB_WORKSPACE}/${TARGET_DIR}"
+          if [ -d "${GITHUB_WORKSPACE}/api" ]; then
+            OPENAPI_DIR="${GITHUB_WORKSPACE}/api"
+          fi
+
+          GLOBAL_FLAGS="--upload-mode upload --log"
+          if [ "${ENFORCEMENT_MODE}" = "audit" ]; then
+            GLOBAL_FLAGS="${GLOBAL_FLAGS} --soft-fail"
+          fi
+          cortexcli ${GLOBAL_FLAGS} code scan \
+            --directory "${OPENAPI_DIR}" \
+            --repo-id "${{ github.repository }}" \
+            --branch "${{ github.ref_name }}" \
+            --source GITHUB_ACTIONS \
+            --framework openapi \
+            --output json \
+            --output-file-path reports/openapi-static-results.json
+
+      # Step 2: Container Image Vulnerability, Malware & SBOM Scan (CWP) using your existing sca_dockerfile/Dockerfile.sca
+      - name: "Step 2: Build and Scan Container Image + SBOM (CWP)"
+        if: ${{ github.event.inputs.run_container_image_scan != 'false' }}
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          IMAGE_TAG="cortex-demo-sca:run-${{ github.run_number }}"
+          docker build -f sca_dockerfile/Dockerfile.sca -t "${IMAGE_TAG}" sca_dockerfile
+
+          GLOBAL_FLAGS="--log"
+          if [ "${ENFORCEMENT_MODE}" = "audit" ]; then
+            GLOBAL_FLAGS="${GLOBAL_FLAGS} --soft-fail"
+          fi
+          cortexcli ${GLOBAL_FLAGS} image scan "${IMAGE_TAG}"
+
+          cortexcli image sbom \
+            --output-format json \
+            --output-file reports/image-sbom.json \
+            --fields author \
+            --fields binaries \
+            --fields license \
+            --fields name \
+            --fields purl \
+            --fields sourcePackage \
+            --fields type \
+            --fields version \
+            "${IMAGE_TAG}"
+
+      # Step 3: Live API Security Endpoint Scan (Dynamic API Validation)
+      # Note: API Security does not support global --soft-fail or --upload-mode flags
+      - name: "Step 3: Live API Security Endpoint Scan"
+        if: ${{ github.event.inputs.run_live_api_scan != 'false' }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "${GITHUB_WORKSPACE}/api/openapi.yaml" ] || [ ! -f "${GITHUB_WORKSPACE}/docker/Dockerfile" ]; then
+            echo "Skipping Live API Security scan: add api/openapi.yaml, app/server.js, app/package.json, and docker/Dockerfile to enable."
+            exit 0
+          fi
+
+          mkdir -p reports
+          API_IMAGE_TAG="cortex-demo-api:run-${{ github.run_number }}"
+          trap 'docker rm -f cortex-demo-api >/dev/null 2>&1 || true' EXIT
+
+          docker build -f docker/Dockerfile -t "${API_IMAGE_TAG}" .
+          docker run -d --name cortex-demo-api -p 3000:3000 "${API_IMAGE_TAG}"
+
+          HEALTHY=false
+          for i in $(seq 1 15); do
+            if curl -sf http://127.0.0.1:3000/health > /dev/null; then
+              HEALTHY=true
+              echo "Demo API is healthy."
+              break
+            fi
+            sleep 2
+          done
+          if [ "${HEALTHY}" != "true" ]; then
+            echo "Demo API failed to become healthy."
+            docker logs cortex-demo-api || true
+            exit 1
+          fi
+
+          set +e
+          cortexcli api scan \
+            --scanned-app-url "http://127.0.0.1:3000" \
+            --api-spec-file "${GITHUB_WORKSPACE}/api/openapi.yaml" \
+            --api-spec-type openapi \
+            --concurrency 5 \
+            --timeout 300 \
+            --output-file reports/api-security-report.json
+          SCAN_EXIT=$?
+          set -e
+
+          echo "API Security scan exited with code: ${SCAN_EXIT}"
+          if [ "${ENFORCEMENT_MODE}" = "enforce" ] && [ "${SCAN_EXIT}" -ne 0 ]; then
+            exit "${SCAN_EXIT}"
+          fi
+
+      - name: Upload Scan Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cortex-appsec-reports
+          path: reports/
+          if-no-files-found: warn
+
+      - name: Upload CloudFormation SARIF to GitHub Code Scanning
+        if: always() && hashFiles('reports/cloudformation-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: reports/cloudformation-results.sarif
+          category: cortex-cloud-cloudformation
+
+      - name: Upload Kubernetes SARIF to GitHub Code Scanning
+        if: always() && hashFiles('reports/kubernetes-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: reports/kubernetes-results.sarif
+          category: cortex-cloud-kubernetes
+
+      - name: Upload Terraform SARIF to GitHub Code Scanning
+        if: always() && hashFiles('reports/terraform-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: reports/terraform-results.sarif
+          category: cortex-cloud-terraform
+
+      - name: Upload Dockerfile SARIF to GitHub Code Scanning
+        if: always() && hashFiles('reports/dockerfile-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: reports/dockerfile-results.sarif
+          category: cortex-cloud-dockerfile
