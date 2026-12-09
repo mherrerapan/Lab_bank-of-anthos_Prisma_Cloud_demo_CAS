@@ -4,3 +4,6 @@ Resources:
     Type: AWS::IAM::User # VULNERABLE: Triggers the GIA-03 block
     Properties:
       UserName: LocalDemoUser
+      Tags:
+        - Key: yor_trace
+          Value: ddbe9b9c-30e1-4911-aa07-72c92e187a15
