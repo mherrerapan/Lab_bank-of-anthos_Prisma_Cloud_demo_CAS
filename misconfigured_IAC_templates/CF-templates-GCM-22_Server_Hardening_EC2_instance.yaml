@@ -11,3 +11,6 @@ Resources:
           Ebs:
             VolumeSize: 8
             # VULNERABLE: Encrypted is omitted/false#
+      Tags:
+        - Key: yor_trace
+          Value: 31c60f33-3ab3-4e73-8ceb-88e54ac0407a
